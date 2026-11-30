@@ -49,7 +49,7 @@ class ReplayBuffer:
     def __init__(self, capacity):
         self.capacity = capacity #経験再生バッファに貯めておく手の上限
         self.states = np.zeros((capacity, 2, BOARD_SIZE, BOARD_SIZE), dtype=np.float32)
-        self.actions = np.zeros(capacity, dtype=np.int64)
+        self.actions = np.zeros(capacity, dtype=np.int64) #実際に打った手のQ値
         self.rewards = np.zeros(capacity, dtype=np.float32)
         self.next_states = np.zeros((capacity, 2, BOARD_SIZE, BOARD_SIZE), dtype=np.float32)
         self.dones = np.zeros(capacity, dtype=np.float32)
@@ -143,7 +143,7 @@ def select_action(model, env, epsilon, device): #どこに置くかを決める�
 # =====================================================================
 def train_step(model, target_model, optimizer, buffer, batch_size, gamma, device):
     (states, actions, rewards, next_states,
-     dones, signs, next_masks) = buffer.sample(batch_size) #ランダムにバッチサイズ分だけデータを取り出す
+     dones, signs, next_masks) = buffer.sample(batch_size) #経験再生バッファからランダムにバッチサイズ分だけデータを取り出す
 
     states = torch.from_numpy(states).to(device) #全てGPU(CPU)に渡す作業
     actions = torch.from_numpy(actions).to(device)
@@ -155,23 +155,23 @@ def train_step(model, target_model, optimizer, buffer, batch_size, gamma, device
 
     # 現在のネットワークが出した「実際に打った手」のQ値
     model.train() #学習モード
-    q_all = model(states) #推論を行う                                       # (B, 64)
-    q_sa = q_all.gather(1, actions.unsqueeze(1)).squeeze(1)      # (B,)
+    q_all = model(states) #推論を行う                             # (B, 64)
+    q_sa = q_all.gather(1, actions.unsqueeze(1)).squeeze(1) #実際に打った手のQ値をバッチサイズ分取り出す      # (B,)
 
     # 目標値: 終局なら報酬そのもの。そうでなければ、次の局面の最大Q値(合法手のみ)を
-    # 符号付きで足す。次の局面は相手視点なので符号を反転する(-1)。
-    with torch.no_grad():
-        next_q = target_model(next_states)                       # (B, 64)
-        next_q = next_q.masked_fill(~next_masks, -1e9)           # 非合法手は選ばれないように
-        max_next_q = next_q.max(dim=1).values                    # (B,)
+    # 符号付きで足す。次の局面は相手視点なので符号を反転する(-1)。 #つまり、次の手に大きなQ値の手が存在するなら、その前の手はあまり良くなかった、ということ(?)
+    with torch.no_grad():#目標値計算
+        next_q = target_model(next_states) #目標値がモデルの更新で動かないように、少し古いモデルを用いて計算                      # (B, 64)
+        next_q = next_q.masked_fill(~next_masks, -1e9) #~: 真偽反転。masked_fill: Trueのマスを-1e9で置き換える。          # 非合法手は選ばれないように
+        max_next_q = next_q.max(dim=1).values #最大のQ値を取り出す。                   # (B,)
         targets = rewards + (1.0 - dones) * signs * gamma * max_next_q #学習時の目標値
 
-    loss = F.smooth_l1_loss(q_sa, targets)
-    optimizer.zero_grad()
+    loss = F.smooth_l1_loss(q_sa, targets) #学習が安定しやすい損失関数
+    optimizer.zero_grad() #勾配リセット
     loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)  # 勾配が暴れすぎないように
-    optimizer.step()
-    return loss.item()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)  # 勾配が暴れすぎないように、勾配全体をベクトルとして、ノルムを10以下にスケーリング
+    optimizer.step() #勾配によってパラメータを更新
+    return loss.item() #.item(): torchからfloatを取り出す。損失を数値として渡し、平均損失を求める際の要素とする
 
 
 # =====================================================================
@@ -180,21 +180,21 @@ def train_step(model, target_model, optimizer, buffer, batch_size, gamma, device
 def evaluate_vs_random(model, device, num_games):
     """
     学習中のAI(ε=0、常に最良手)が、ランダムに打つ相手と対戦したときの
-    勝ち・引き分け・負けの割合を返す。黒番・白番を交互に担当する。
+    勝ち・引き分け・負けの割合を返す。黒番・白番を交互に担当する。先手が変更になる。
     """
     env = OthelloEnv()
     wins = draws = losses = 0
     for g in range(num_games):
         agent_color = BLACK if g % 2 == 0 else WHITE
         env.reset()
-        while not env.done:
-            if env.current_player == agent_color:
-                action = select_action(model, env, 0.0, device)
+        while not env.done: #終局まで繰り返し
+            if env.current_player == agent_color: #モデルによる選択
+                action = select_action(model, env, 0.0, device) #Q値最大のインデクスを返す
             else:
-                action = random.choice(env.legal_actions())
-            env.step(action)
+                action = random.choice(env.legal_actions()) #相手はランダムに手を選ぶ
+            env.step(action) #実際に手を打って、ゲームを進行する。
 
-        black = int(np.sum(env.board == BLACK))
+        black = int(np.sum(env.board == BLACK)) #勝利判定
         white = int(np.sum(env.board == WHITE))
         margin = (black - white) * agent_color  # AI側から見た石数の差(BLACK=1, WHITE=-1)
         if margin > 0:
@@ -203,7 +203,7 @@ def evaluate_vs_random(model, device, num_games):
             losses += 1
         else:
             draws += 1
-    return wins / num_games, draws / num_games, losses / num_games
+    return wins / num_games, draws / num_games, losses / num_games #勝利割合を返す
 
 
 # =====================================================================
@@ -225,22 +225,22 @@ def train(args):
         device = torch.device(args.device)
     print(f"使用デバイス: {device}")
 
-    os.makedirs(args.out_dir, exist_ok=True)
+    os.makedirs(args.out_dir, exist_ok=True) #checkpointsフォルダ内にあるファイル
     latest_path = os.path.join(args.out_dir, "latest.pt")
     best_path = os.path.join(args.out_dir, "best.pt")
     log_path = os.path.join(args.out_dir, "training_log.csv")
 
-    model = make_model(args, device)
+    model = make_model(args, device) #Othello CNNモデルを生成
     target_model = make_model(args, device)
-    target_model.load_state_dict(model.state_dict())
-    target_model.eval()
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    target_model.load_state_dict(model.state_dict()) #保存したパラメータ辞書state_dictをモデルに読み込むload state dict
+    target_model.eval() #モデルを評価モードに切り替える
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr) #モーメンタムなどによって、パラメータ毎に学習率を自動調整するアルゴリズム
     buffer = ReplayBuffer(args.buffer_size)
     env = OthelloEnv()
 
     start_game = 0
     train_steps = 0
-    best_win_rate = -1.0
+    best_win_rate = -1.0 #-----------------ここまで--------------------------------------------------------
 
     if args.resume and os.path.exists(latest_path):
         ckpt = torch.load(latest_path, map_location=device)
